@@ -1,48 +1,58 @@
-"""fake_llm.py — A no-API stand-in for the real LLM call.
+"""Offline stand-in for the real LLM call — no key, no network, no cost.
 
-Why this file exists
---------------------
-During the W2 live session we want to demonstrate async patterns, retries,
-and structured logging without burning OpenAI API quota — and we want
-*reliable* failures to show retry-with-backoff in action.
+Why this exists
+---------------
+Tests, demos and UI work all need a model that answers. Paying an API for that
+is slow, non-deterministic and expensive, and it makes the test suite depend on
+someone else's uptime. This module answers from a canned table instead.
 
-This module exposes the same Pydantic shape as the real path and one
-async function, ``fake_ask_llm``, which:
+The contract is deliberately identical to :mod:`src.pipeline.llm_client`:
+:func:`fake_complete` returns the same :class:`~src.pipeline.models.LLMCallRecord`
+and :func:`fake_stream` yields the same
+:class:`~src.pipeline.llm_client.StreamEvent` values. Every switch behaves the
+same way it does against the real API — structured output populates confidence,
+sentiment and translation; the token guard runs and can reject; usage and cost
+are recorded. That is what makes ``use_fake`` a safe thing to flip: the code
+path under test is the code path that ships.
 
-* sleeps for a random latency in ``[min_latency, max_latency]`` to simulate
-  network I/O — that latency is what makes async parallelism visible;
-* returns a Pydantic ``Answer`` with a canned response for a handful of
-  keywords, falling back to a generic message;
-* raises ``FakeLLMError`` at a configurable rate so we can teach retry.
+Two things are honestly simulated rather than real:
 
-For the lab learners swap to the real ``AsyncOpenAI`` client. The interface
-(``Question`` → ``Answer``) is identical, so the rest of the pipeline
-doesn't change.
+* **Latency**, via a random sleep — without it the async batching in
+  :mod:`src.pipeline.pipeline` has nothing to overlap and its concurrency is
+  invisible.
+* **Failure**, via ``fail_rate`` — a reliable way to exercise retry-with-backoff
+  on demand, which a real API will not give you when you want it.
+
+The translation is a labelled placeholder, not a translation. Faking that
+convincingly would mean shipping a translation table nobody would trust; a
+visibly marked stub is more honest than a wrong Spanish sentence.
 """
-
 from __future__ import annotations
 
 import asyncio
 import random
+import time
+from typing import AsyncIterator
 
-from pydantic import BaseModel
+from .cost import compute_cost_usd
+from .errors import BudgetExceededError, PipelineError
+from .llm_client import StreamEvent
+from .logging_config import get_logger
+from .models import LLMCallRecord, Question
+from .recorder import record_call, record_rejection
+from .schemas import build_answer_tool
+from .settings import Settings
+from .token_guard import check_budget
+
+log = get_logger()
 
 
-class Question(BaseModel):
-    text: str
+class FakeLLMError(PipelineError):
+    """Raised by the fake path when configured to fail — a simulated transient error.
 
-
-class Answer(BaseModel):
-    question: str
-    text: str
-    cost_usd: float
-    retries: int = 0
-    confidence: float = 1.0
-    sources: list[str] = []
-
-
-class FakeLLMError(Exception):
-    """Raised by ``fake_ask_llm`` when configured to fail (simulated transient error)."""
+    Derives from :class:`PipelineError` but *not* from ``BudgetExceededError``,
+    so the retry wrapper treats it as retryable. That is the whole point of it.
+    """
 
 
 _CANNED: dict[str, str] = {
@@ -140,47 +150,147 @@ def _pick(text: str) -> str:
     return f"(simulated answer) A grounded, concise response to: {text}"
 
 
-async def fake_ask_llm(
+def _sentiment_for(text: str) -> str:
+    """Assign a sentiment deterministically from the answer's wording.
+
+    Deterministic on purpose: a fake that returned a random sentiment would make
+    every test that touches structured output flaky.
+    """
+    lower = text.lower()
+    if any(word in lower for word in ("hallucinat", "fail", "incorrect", "trap", "brittle")):
+        return "negative"
+    if any(word in lower for word in ("powers", "ideal", "wins", "grounded", "useful")):
+        return "positive"
+    return "neutral"
+
+
+def _build_record(question: str, settings: Settings, *, streamed: bool) -> LLMCallRecord:
+    """Assemble the record a fake call returns, honouring the settings switches."""
+    text = _pick(question)
+    prompt_tokens = max(1, len(question) // 4)
+    completion_tokens = max(1, len(text) // 4)
+
+    record = LLMCallRecord(
+        request_id=f"fake-{int(time.time() * 1000)}",
+        model=settings.model,
+        model_version=f"{settings.model}-fake",
+        content=text,
+        finish_reason="stop",
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=prompt_tokens + completion_tokens,
+        cost_usd=compute_cost_usd(settings.model, prompt_tokens, completion_tokens),
+        streamed=streamed,
+        structured=settings.use_structured_output,
+        is_fake=True,
+    )
+    if settings.use_structured_output:
+        record.confidence = 0.85
+        record.sentiment = _sentiment_for(text)
+        record.translation_language = settings.translation_language
+        record.translation = f"[{settings.translation_language} translation of the answer above]"
+    return record
+
+
+def _guard(question: str, settings: Settings) -> int:
+    """Run the same pre-call guard the real path runs; return the token estimate.
+
+    The fake path is free, so there is no money to protect here — but a guard
+    that only engages against the real API is a guard nobody can test. Running it
+    in fake mode means the rejection behaviour is exercised by the offline suite.
+    """
+    messages = [{"role": "user", "content": question}]
+    tools = (
+        [build_answer_tool(settings.translation_language, require_sources=settings.require_sources)]
+        if settings.use_structured_output
+        else None
+    )
+    try:
+        return check_budget(messages, settings, tools).prompt_tokens
+    except BudgetExceededError as exc:
+        record_rejection(
+            question,
+            settings.model,
+            str(exc),
+            estimated_prompt_tokens=getattr(exc, "estimated_tokens", 0),
+        )
+        raise
+
+
+async def fake_complete(
     q: Question,
+    settings: Settings,
     *,
     min_latency: float = 0.3,
     max_latency: float = 1.5,
     fail_rate: float = 0.0,
-) -> Answer:
-    """Drop-in replacement for the real LLM call — no network, no API key.
+) -> LLMCallRecord:
+    """Non-streaming fake call — mirrors :meth:`LLMClient.acomplete`.
 
     Parameters
     ----------
-    q : Question
-        The question to answer (same Pydantic model the real path uses).
-    min_latency, max_latency : float
-        Sleep range in seconds — simulates network jitter so async parallelism
-        is visible.
-    fail_rate : float
-        Probability in ``[0.0, 1.0]`` of raising :class:`FakeLLMError`,
-        simulating a transient API failure. Use this to teach
-        retry-with-backoff during the live session.
+    q:
+        The question to answer.
+    settings:
+        Configuration; the same switches apply as on the real path.
+    min_latency, max_latency:
+        Simulated network jitter, in seconds.
+    fail_rate:
+        Probability in ``[0.0, 1.0]`` of raising :class:`FakeLLMError`.
+
+    Raises
+    ------
+    BudgetExceededError
+        The guard rejected the call, exactly as it would against the real API.
+    FakeLLMError
+        A simulated transient failure, for exercising retry-with-backoff.
     """
+    estimated = _guard(q.text, settings)
+
+    started = time.perf_counter()
     await asyncio.sleep(random.uniform(min_latency, max_latency))
     if fail_rate > 0.0 and random.random() < fail_rate:
         raise FakeLLMError(f"simulated transient failure: {q.text[:50]}")
-    return Answer(
-        question=q.text,
-        text=_pick(q.text),
-        cost_usd=0.0001,
-    )
+
+    record = _build_record(q.text, settings, streamed=False)
+    record.latency_ms = (time.perf_counter() - started) * 1000
+    record.estimated_prompt_tokens = estimated
+    log.info("llm_call", extra={"data": {**record.log_payload(), "status": "ok"}})
+    record_call(record, question=q.text)
+    return record
 
 
-if __name__ == "__main__":
-    # Quick smoke test — `python fake_llm.py`
-    async def _demo() -> None:
-        questions = [
-            Question(text="What is RAG in one sentence?"),
-            Question(text="Why might an LLM hallucinate?"),
-            Question(text="What does temperature do in an LLM call?"),
-        ]
-        for q in questions:
-            a = await fake_ask_llm(q)
-            print(f"Q: {q.text}\nA: {a.text}\n")
+async def fake_stream(
+    q: Question,
+    settings: Settings,
+    *,
+    chunk_delay: float = 0.03,
+    fail_rate: float = 0.0,
+) -> AsyncIterator[StreamEvent]:
+    """Streaming fake call — mirrors :meth:`LLMClient.astream`.
 
-    asyncio.run(_demo())
+    Yields word-sized deltas, then one final event carrying the record. The
+    fragments are coarser than a real tokeniser's, which is fine: what a caller
+    needs to handle is *arbitrary* fragmentation, and word-sized pieces exercise
+    that just as well.
+    """
+    estimated = _guard(q.text, settings)
+
+    started = time.perf_counter()
+    if fail_rate > 0.0 and random.random() < fail_rate:
+        raise FakeLLMError(f"simulated transient failure: {q.text[:50]}")
+
+    record = _build_record(q.text, settings, streamed=True)
+    record.estimated_prompt_tokens = estimated
+
+    # Re-attach the separator to all but the first word so the concatenated
+    # deltas equal record.content exactly — a caller that compares the two
+    # should find them identical, as it would on the real path.
+    for index, word in enumerate(record.content.split(" ")):
+        yield StreamEvent(delta=word if index == 0 else " " + word)
+        await asyncio.sleep(chunk_delay)
+
+    record.latency_ms = (time.perf_counter() - started) * 1000
+    log.info("llm_call", extra={"data": {**record.log_payload(), "status": "ok"}})
+    record_call(record, question=q.text)
+    yield StreamEvent(record=record)
